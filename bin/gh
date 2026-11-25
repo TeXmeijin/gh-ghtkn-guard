@@ -71,10 +71,15 @@ def env_from_direnv(name: str) -> str:
 
 
 def ghtkn_app_name() -> str:
-    app_name = os.environ.get("GHTKN_APP_NAME", "").strip()
+    # The cwd's direnv wins over the inherited environment. A process started from
+    # another owner's directory (a background agent daemon, a relay) carries that
+    # directory's GHTKN_APP_NAME, and gh would run with the wrong org's App.
+    # `direnv export json` returns only what differs from the current environment,
+    # so it is empty when the inherited value already matches the cwd.
+    app_name = env_from_direnv("GHTKN_APP_NAME")
     if app_name:
         return app_name
-    app_name = env_from_direnv("GHTKN_APP_NAME")
+    app_name = os.environ.get("GHTKN_APP_NAME", "").strip()
     if app_name:
         return app_name
     raise SystemExit(
@@ -198,6 +203,10 @@ def ghtkn_token(app_name: str) -> str:
             raise SystemExit(proc.returncode)
         eprint(f"{APP}: if authorization is missing or expired, run this once in a normal interactive terminal:")
         eprint(f"{APP}:   ghtkn auth {shlex.quote(app_name)}")
+        eprint(f"{APP}: NOTE FOR CODING AGENTS: first check that {app_name} is the App for this repository's owner")
+        eprint(f"{APP}: (the cwd's direnv sets GHTKN_APP_NAME). If it is, start `ghtkn auth {shlex.quote(app_name)}` yourself")
+        eprint(f"{APP}: in the background (outside the sandbox). It prints a one-time code and a github.com/login/device URL,")
+        eprint(f"{APP}: then waits until the user approves. Give the user that code and URL, wait for it to exit, then retry gh.")
         eprint(f"{APP}: if the error above is TLS/x509-related, run `gh` as a top-level command outside the agent sandbox.")
         raise SystemExit(proc.returncode)
 
