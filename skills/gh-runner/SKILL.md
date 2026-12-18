@@ -38,13 +38,13 @@ ghtkn caches a User Access Token for ~8h. The wrapper calls
 cache fails fast instead of starting interactive authentication inside an agent
 command.
 
-If the first `gh` call fails with a ghtkn message saying a token cannot be
-created via Device Flow, ask the human to run this once in a normal interactive
-terminal and then retry the same `gh` command:
+When authentication is required:
 
-```
-ghtkn auth "$GHTKN_APP_NAME"
-```
+1. Run `ghtkn auth "$GHTKN_APP_NAME"` in a persistent PTY.
+2. Immediately show meijin the device code, login URL, and expiry.
+3. Keep the process running until browser approval, then retry the original command.
+
+Do not wait for a code request or ask meijin to run a terminal command.
 
 Do not ask them to run `gh auth login`; the real `gh` is intentionally logged
 out. Do not ask them to run `ghtkn get`; `get` outputs a token and is not the
@@ -148,12 +148,8 @@ invisible.
 
 If a call returns `HTTP 401 Bad credentials` or `gh auth status` says `The
 token in GH_TOKEN is invalid`, just retry the command — the wrapper will
-fetch a fresh token if one is cached. If that still fails, ask the human to
-refresh explicitly **once** in a normal interactive terminal:
-
-```
-ghtkn auth "$GHTKN_APP_NAME"
-```
+fetch a fresh token if one is cached. If that still fails, use the
+authentication workflow above once.
 
 Never log, paste, or commit a token. No `echo "$GH_TOKEN"` even for a prefix
 sanity check unless absolutely necessary.
@@ -173,10 +169,17 @@ Prefer native subcommands:
 | PR review (top-level) | `gh pr review <n> --approve\|--comment\|--request-changes --body-file -` |
 | Same for PR comments | `gh pr comment <n> ...` (same flag set as `issue comment`) |
 
-If you genuinely need a write that has no native equivalent (precise
-comment-id edit, review dismiss, GraphQL mutation, inline diff review
-comment), pause and ask the user. Do not override the wrapper to push
-through.
+Inline diff review comments have no native subcommand, so the wrapper lets
+these through without the override:
+
+- `POST repos/<owner>/<repo>/pulls/<n>/comments` and `.../comments/<id>/replies`
+- `POST repos/<owner>/<repo>/pulls/<n>/reviews` with `event` `COMMENT` (or no
+  `event`), e.g. `gh api -X POST repos/o/r/pulls/1/reviews --input - <<'EOF'`
+  with a JSON body holding `commit_id`, `event` and `comments`
+
+If you genuinely need any other write that has no native equivalent (precise
+comment-id edit, review dismiss, GraphQL mutation), pause and ask the user.
+Do not override the wrapper to push through.
 
 ## Multi-line / quoted body content
 
