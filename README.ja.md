@@ -116,6 +116,16 @@ ghtkn auth "$GHTKN_APP_NAME"
 - `gh api` はデフォルトで read-like method (`GET`, `HEAD`, `OPTIONS`) のみに
   制限する
 
+agent が誤って使っても害の小さい書き込みは、下の上書きなしで通す（`bin/gh` の
+`allowlisted_api_write`）。
+
+- `POST repos/<owner>/<repo>/pulls/<n>/comments` と
+  `.../pulls/<n>/comments/<id>/replies`（PR の行へのレビューコメント）
+- `POST repos/<owner>/<repo>/pulls/<n>/reviews` のうち、`event` が `COMMENT` か
+  指定なし（レビューは下書きのまま残る）のもの。`event` は `-f`/`-F` の
+  フィールドと `--input` の JSON の両方から読む。`APPROVE` と
+  `REQUEST_CHANGES` は PR のレビューの状態を変えるので止める
+
 1 shell session だけ write-likely な `gh api` を許可する場合:
 
 ```zsh

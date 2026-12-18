@@ -116,6 +116,16 @@ exposure:
 - `GH_TOKEN` is not stored in the agent shell environment
 - `gh api` defaults to read-like methods only (`GET`, `HEAD`, `OPTIONS`)
 
+A few writes stay harmless even if an agent misuses them, so they run without
+the override below (`allowlisted_api_write` in `bin/gh`):
+
+- `POST repos/<owner>/<repo>/pulls/<n>/comments` and
+  `.../pulls/<n>/comments/<id>/replies` (inline PR review comments)
+- `POST repos/<owner>/<repo>/pulls/<n>/reviews` when `event` is `COMMENT` or
+  absent (an absent `event` leaves the review as a pending draft). The wrapper
+  reads `event` from `-f`/`-F` fields and from the `--input` JSON, and blocks
+  `APPROVE` and `REQUEST_CHANGES` because they change the PR's review state
+
 To allow write-likely `gh api` calls for one shell session:
 
 ```zsh

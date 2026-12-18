@@ -13,6 +13,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -159,6 +160,115 @@ def is_api_write(args: list[str]) -> tuple[bool, str]:
     return False, ""
 
 
+# `gh api` flags that take a value as the next argument.
+API_VALUE_FLAGS = {
+    "-X", "--method", "-H", "--header", "-f", "--raw-field", "-F", "--field",
+    "--input", "-q", "--jq", "-t", "--template", "--hostname", "-p", "--preview", "--cache",
+}
+
+PR_REVIEW_ENDPOINT = re.compile(r"^/?repos/[^/]+/[^/]+/pulls/\d+/reviews/?$")
+PR_REVIEW_COMMENT_ENDPOINT = re.compile(r"^/?repos/[^/]+/[^/]+/pulls/\d+/comments(?:/\d+/replies)?/?$")
+
+
+class ApiRequest:
+    def __init__(self) -> None:
+        self.method = ""
+        self.endpoints: list[str] = []
+        self.fields: list[tuple[str, str]] = []
+        self.input = ""
+        self.parsed = True
+
+
+def parse_api_request(args: list[str]) -> ApiRequest:
+    req = ApiRequest()
+    i = 1
+    while i < len(args):
+        arg = args[i]
+        if arg in API_VALUE_FLAGS:
+            if i + 1 >= len(args):
+                req.parsed = False
+                return req
+            value = args[i + 1]
+            flag = arg
+            i += 2
+        elif arg.startswith("--") and "=" in arg and arg.split("=", 1)[0] in API_VALUE_FLAGS:
+            flag, value = arg.split("=", 1)
+            i += 1
+        elif arg.startswith("-X") and len(arg) > 2:
+            flag, value = "-X", arg[2:]
+            i += 1
+        elif arg.startswith("-"):
+            i += 1
+            continue
+        else:
+            req.endpoints.append(arg)
+            i += 1
+            continue
+
+        if flag in {"-X", "--method"}:
+            req.method = value.upper()
+        elif flag in {"-f", "--raw-field", "-F", "--field"}:
+            key, _, field_value = value.partition("=")
+            req.fields.append((key, field_value))
+        elif flag == "--input":
+            req.input = value
+
+    if not req.method:
+        req.method = "POST" if req.fields or req.input else "GET"
+    return req
+
+
+def read_input_body(path: str) -> bytes | None:
+    try:
+        if path == "-":
+            return sys.stdin.buffer.read()
+        return Path(path).read_bytes()
+    except OSError:
+        return None
+
+
+def is_comment_only_review(req: ApiRequest) -> tuple[bool, bytes | None]:
+    """A PR review is allowed only when it cannot approve or request changes.
+
+    `event` must be COMMENT, or absent (the review stays PENDING as a draft).
+    Returns the stdin body it consumed, so the caller can hand it to the real gh.
+    """
+    events = [value for key, value in req.fields if key == "event"]
+    body: bytes | None = None
+    if req.input:
+        body = read_input_body(req.input)
+        if body is None:
+            return False, None
+        try:
+            payload = json.loads(body)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return False, body
+        if not isinstance(payload, dict):
+            return False, body
+        if payload.get("event") is not None:
+            events.append(str(payload["event"]))
+    ok = all(event.upper() == "COMMENT" for event in events)
+    return ok, body if req.input == "-" else None
+
+
+def allowlisted_api_write(args: list[str]) -> tuple[bool, str, bytes | None]:
+    """Writes that stay harmless even if an agent misuses them.
+
+    Returns (allowed, label, stdin body consumed while checking).
+    Add a rule here only for a write whose worst case the owner accepts without review.
+    """
+    req = parse_api_request(args)
+    if not req.parsed or req.method != "POST" or len(req.endpoints) != 1:
+        return False, "", None
+    endpoint = req.endpoints[0]
+    if PR_REVIEW_COMMENT_ENDPOINT.match(endpoint):
+        return True, "PR review comment", None
+    if PR_REVIEW_ENDPOINT.match(endpoint):
+        ok, body = is_comment_only_review(req)
+        return ok, "PR review with COMMENT event", body
+    return False, "", None
+
+
 def in_agent_sandbox() -> bool:
     # Claude Code's Bash sandbox sets SANDBOX_RUNTIME=1; unsandboxed runs leave it unset.
     return os.environ.get("SANDBOX_RUNTIME") == "1"
@@ -248,6 +358,8 @@ Optional environment:
   GH_GHTKN_GUARD_GHTKN_BIN=/path/to/ghtkn
   GH_GHTKN_GUARD_DIRENV_BIN=/path/to/direnv
   GH_GHTKN_GUARD_ALLOW_WRITE=1  allow write-likely `gh api` calls
+                            (PR review comments and COMMENT-only PR reviews
+                            are allowed without it)
   GH_GHTKN_GUARD_GHTKN_TIMEOUT_SECONDS=300
 """
     )
@@ -271,20 +383,28 @@ def main() -> int:
         eprint(f"{APP}: command was: gh {' '.join(shlex.quote(arg) for arg in args)}")
         return 2
 
+    stdin_body: bytes | None = None
     if args[0] == "api" and not os.environ.get("GH_GHTKN_GUARD_ALLOW_WRITE"):
         is_write, reason = is_api_write(args)
         if is_write:
-            eprint(f"{APP}: blocked write-likely `gh api` ({reason}).")
-            eprint(f"{APP}: command was: gh {' '.join(shlex.quote(arg) for arg in args)}")
-            eprint(f"{APP}: to override for one shell session, run:")
-            eprint(f"{APP}:   export GH_GHTKN_GUARD_ALLOW_WRITE=1")
-            return 2
+            allowed, _label, stdin_body = allowlisted_api_write(args)
+            if not allowed:
+                eprint(f"{APP}: blocked write-likely `gh api` ({reason}).")
+                eprint(f"{APP}: command was: gh {' '.join(shlex.quote(arg) for arg in args)}")
+                eprint(f"{APP}: allowed without override: POST pulls/<n>/comments, pulls/<n>/comments/<id>/replies,")
+                eprint(f"{APP}:   and pulls/<n>/reviews whose event is COMMENT or absent.")
+                eprint(f"{APP}: to override for one shell session, run:")
+                eprint(f"{APP}:   export GH_GHTKN_GUARD_ALLOW_WRITE=1")
+                return 2
 
     token = ghtkn_token(ghtkn_app_name())
     env = os.environ.copy()
     env["GH_TOKEN"] = token
     env["GITHUB_TOKEN"] = token
-    proc = subprocess.run([real_gh_bin(), *args], env=env)
+    if stdin_body is not None:
+        proc = subprocess.run([real_gh_bin(), *args], env=env, input=stdin_body)
+    else:
+        proc = subprocess.run([real_gh_bin(), *args], env=env)
     return proc.returncode
 
 
